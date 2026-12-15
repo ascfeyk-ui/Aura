@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Scatta e rispondi</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+  video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+  #tap{position:fixed;inset:0;z-index:1}
+  #answer{position:fixed;left:0;right:0;bottom:0;z-index:2;pointer-events:none;
+    padding:28px 18px calc(22px + env(safe-area-inset-bottom));text-align:center;
+    background:linear-gradient(transparent,rgba(0,0,0,.88) 30%);
+    font-size:34px;font-weight:700;line-height:1.2;white-space:pre-wrap;overflow-wrap:anywhere}
+  #answer.small{font-size:16px;font-weight:500;opacity:.85}
+  #hint{position:fixed;top:calc(10px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:2;
+    font-size:13px;background:rgba(0,0,0,.55);padding:6px 12px;border-radius:14px;pointer-events:none;white-space:nowrap}
+  #gear{position:fixed;top:calc(8px + env(safe-area-inset-top));right:10px;z-index:3;font-size:22px;
+    background:rgba(0,0,0,.55);border:0;color:#fff;border-radius:50%;width:40px;height:40px}
+  #flash{position:fixed;inset:0;background:#fff;opacity:0;z-index:4;pointer-events:none;transition:opacity .25s}
+  #setup{position:fixed;inset:0;background:#111;display:none;flex-direction:column;gap:14px;padding:24px;justify-content:center;z-index:10;user-select:text;-webkit-user-select:text}
+  #setup.open{display:flex}
+  #setup input,#setup select,#setup button{font-size:17px;padding:12px;border-radius:10px;border:1px solid #444;background:#222;color:#fff}
+  #setup button.go{background:#2d7ff9;border:0;font-weight:600}
+  #setup small{color:#aaa}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<div id="tap"></div>
+<div id="hint">Tocca lo schermo per scattare</div>
+<button id="gear" aria-label="Impostazioni">⚙︎</button>
+<div id="answer" class="small"></div>
+<div id="flash"></div>
+
+<div id="setup">
+  <h2 style="margin:0">Impostazioni</h2>
+  <label>Chiave API Anthropic<br>
+    <input id="key" type="password" placeholder="sk-ant-..." style="width:100%;box-sizing:border-box">
+  </label>
+  <label>Modello<br>
+    <select id="model" style="width:100%">
+      <option value="claude-sonnet-5-5">Sonnet 5.5 (più preciso)</option>
+      <option value="claude-haiku-5-5">Haiku 5.5 (più veloce)</option>
+    </select>
+  </label>
+  <small>La chiave resta solo su questo telefono e viene usata solo per chiamare l'API di Anthropic.</small>
+  <button class="go" id="save">Salva</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('v'), answerEl = $('answer'), setup = $('setup'), flash = $('flash');
+const cfg = { key: localStorage.getItem('key') || '', model: localStorage.getItem('model') || 'claude-sonnet-5-5' };
+$('key').value = cfg.key; $('model').value = cfg.model;
+$('gear').onclick = () => setup.classList.add('open');
+$('save').onclick = () => {
+  cfg.key = $('key').value.trim(); cfg.model = $('model').value;
+  localStorage.setItem('key', cfg.key); localStorage.setItem('model', cfg.model);
+  setup.classList.remove('open');
+};
+if (!cfg.key) setup.classList.add('open');
+
+function show(text, small) { answerEl.textContent = text; answerEl.className = small ? 'small' : ''; }
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
+  });
+  video.srcObject = stream;
+  stream.getVideoTracks()[0].addEventListener('ended', startCamera);
+  await video.play();
+}
+let wl = null;
+async function keepAwake() { try { wl = await navigator.wakeLock.request('screen'); } catch (e) {} }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { keepAwake(); if (video.paused) video.play(); }
+});
+
+function captureJpeg() {
+  const w = video.videoWidth, h = video.videoHeight, k = Math.min(1, 1600 / Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = w * k; c.height = h * k;
+  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.85).split(',')[1];
+}
+
+const PROMPT = "La foto contiene una domanda, di solito con opzioni di risposta (A, B, C, D oppure vero/falso). " +
+  "Rispondi SOLO con l'opzione giusta: la lettera o il numero seguito dal testo dell'opzione, in italiano, per esempio: \"B - Roma\". " +
+  "Nessuna spiegazione, nessuna frase in più. Se la domanda non ha opzioni, rispondi in al massimo 5 parole. " +
+  "Se ci sono più domande, una riga per domanda, numerate. Se non vedi nessuna domanda leggibile, scrivi solo: Foto non leggibile.";
+
+let busy = false;
+async function snap() {
+  if (busy || !video.videoWidth) return;
+  if (!cfg.key) { setup.classList.add('open'); return; }
+  busy = true;
+  const data = captureJpeg();
+  flash.style.opacity = .6; setTimeout(() => flash.style.opacity = 0, 120);
+  show('…', true);
+  try {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': cfg.key, 'anthropic-version': '2023-06-01',
+                 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({
+        model: cfg.model, max_tokens: 200,
+        messages: [{ role: 'user', content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+          { type: 'text', text: PROMPT }
+        ]}]
+      })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error?.message || r.status);
+    show((j.content || []).map(b => b.text || '').join('').trim() || '—');
+  } catch (e) {
+    show('Errore: ' + e.message, true);
+  } finally { busy = false; }
+}
+$('tap').addEventListener('click', snap);
+
+(async () => {
+  try { await startCamera(); await keepAwake(); }
+  catch (e) { show('Camera non disponibile: ' + e.message + '\nApri la pagina da un indirizzo https:// e consenti la fotocamera.', true); }
+})();
+</script>
+</body>
+</html>
